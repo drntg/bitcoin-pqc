@@ -19,6 +19,7 @@
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
 #include <external_signer.h>
+#include <hash.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
 #include <interfaces/wallet.h>
@@ -92,6 +93,91 @@ using util::ReplaceAll;
 using util::ToString;
 
 namespace wallet {
+
+static uint256 PQCSecretIV(const XOnlyPubKey& program_q, uint8_t purpose)
+{
+    HashWriter hasher{TaggedHash("PQCWalletSecret")};
+    hasher << program_q;
+    hasher << purpose;
+    return hasher.GetSHA256();
+}
+
+static CKeyingMaterial MakeKeyingMaterial(std::span<const uint8_t> bytes)
+{
+    CKeyingMaterial out;
+    out.reserve(bytes.size());
+    out.insert(out.end(), bytes.begin(), bytes.end());
+    return out;
+}
+
+static CKeyingMaterial MakeKeyingMaterialFromKey(const CKey& key)
+{
+    CKeyingMaterial out;
+    out.reserve(key.size());
+    for (const std::byte byte : std::span<const std::byte>{key.data(), key.size()}) {
+        out.push_back(std::to_integer<uint8_t>(byte));
+    }
+    return out;
+}
+
+static void ClearPQCPlainSecrets(CWallet::PQCKeyData& data)
+{
+    data.internal_key = CKey{};
+    if (!data.pqc_seckey.empty()) {
+        memory_cleanse(data.pqc_seckey.data(), data.pqc_seckey.size());
+        data.pqc_seckey.clear();
+    }
+}
+
+static bool HasPQCPlainSecrets(const CWallet::PQCKeyData& data)
+{
+    return data.internal_key.IsValid() && !data.pqc_seckey.empty();
+}
+
+static bool EncryptPQCPlainSecrets(const XOnlyPubKey& program_q, const CKeyingMaterial& master_key, CWallet::PQCKeyData& data)
+{
+    if (!HasPQCPlainSecrets(data)) return false;
+
+    if (data.internal_pubkey.IsNull()) {
+        data.internal_pubkey = XOnlyPubKey{data.internal_key.GetPubKey()};
+    }
+    data.internal_key_compressed = data.internal_key.IsCompressed();
+
+    const CKeyingMaterial internal_key_plain{MakeKeyingMaterialFromKey(data.internal_key)};
+    const CKeyingMaterial pqc_seckey_plain{MakeKeyingMaterial(data.pqc_seckey)};
+    if (!EncryptSecret(master_key, internal_key_plain, PQCSecretIV(program_q, /*purpose=*/0), data.crypted_internal_key)) {
+        return false;
+    }
+    if (!EncryptSecret(master_key, pqc_seckey_plain, PQCSecretIV(program_q, /*purpose=*/1), data.crypted_pqc_seckey)) {
+        return false;
+    }
+
+    data.encrypted = true;
+    return true;
+}
+
+static PQCKeyDataDisk MakePQCKeyDataDisk(const CWallet::PQCKeyData& data)
+{
+    PQCKeyDataDisk disk_data;
+    disk_data.version = data.encrypted ? PQCKeyDataDisk::CURRENT_VERSION : PQCKeyDataDisk::VERSION_PLAINTEXT_LEGACY;
+    disk_data.internal_key_compressed = data.internal_key_compressed;
+    disk_data.pqc_scheme_id = data.pqc_scheme_id;
+    disk_data.pqc_pubkey = data.pqc_pubkey;
+
+    if (data.encrypted) {
+        disk_data.flags = PQCKeyDataDisk::FLAG_CRYPTED;
+        const XOnlyPubKey internal_pubkey = data.internal_pubkey.IsNull() && data.internal_key.IsValid() ? XOnlyPubKey{data.internal_key.GetPubKey()} : data.internal_pubkey;
+        std::copy(internal_pubkey.begin(), internal_pubkey.end(), disk_data.internal_pubkey.begin());
+        disk_data.crypted_internal_key = data.crypted_internal_key;
+        disk_data.crypted_pqc_seckey = data.crypted_pqc_seckey;
+    } else {
+        Assume(data.internal_key.IsValid());
+        const auto* internal_key_data = reinterpret_cast<const uint8_t*>(data.internal_key.data());
+        std::copy(internal_key_data, internal_key_data + disk_data.internal_key.size(), disk_data.internal_key.begin());
+        disk_data.pqc_seckey = data.pqc_seckey;
+    }
+    return disk_data;
+}
 
 bool AddWalletSetting(interfaces::Chain& chain, const std::string& wallet_name)
 {
@@ -849,6 +935,13 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
                 // die and let the user reload the unencrypted wallet.
                 assert(false);
             }
+        }
+
+        if (!EncryptPQCKeyData(plain_master_key, *encrypted_batch)) {
+            encrypted_batch->TxnAbort();
+            delete encrypted_batch;
+            encrypted_batch = nullptr;
+            assert(false);
         }
 
         if (!encrypted_batch->TxnCommit()) {
@@ -2226,6 +2319,51 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
         }
     }
 
+    if (sign) {
+        FlatSigningProvider pqc_provider;
+        for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
+            CTxOut utxo;
+            if (!psbtx.GetInputUTXO(utxo, i) || !IsExperimentalPQCWitnessProgram(utxo.scriptPubKey)) {
+                continue;
+            }
+
+            int witver{0};
+            std::vector<unsigned char> witprog;
+            if (!utxo.scriptPubKey.IsWitnessProgram(witver, witprog) || !IsExperimentalPQCWitnessProgram(witver, witprog)) {
+                continue;
+            }
+
+            const XOnlyPubKey program_q{witprog};
+            const auto pqc_it = m_pqc_keydata.find(program_q);
+            if (pqc_it == m_pqc_keydata.end()) {
+                continue;
+            }
+            if (!HasPQCPlainSecrets(pqc_it->second)) {
+                continue;
+            }
+
+            pqc_provider.pqc_data.emplace(program_q, PQCSigningData{
+                .internal_key = pqc_it->second.internal_key,
+                .pqc_scheme_id = pqc_it->second.pqc_scheme_id,
+                .pqc_pubkey = pqc_it->second.pqc_pubkey,
+                .pqc_seckey = pqc_it->second.pqc_seckey,
+            });
+        }
+
+        for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
+            PSBTInput& input = psbtx.inputs.at(i);
+            if (PSBTInputSigned(input)) continue;
+
+            const auto res = SignPSBTInput(pqc_provider, psbtx, i, &txdata, sighash_type, nullptr, finalize);
+            if (res != PSBTError::OK && res != PSBTError::INCOMPLETE) {
+                return res;
+            }
+            if (n_signed && PSBTInputSigned(input)) {
+                (*n_signed)++;
+            }
+        }
+    }
+
     RemoveUnnecessaryTransactions(psbtx);
 
     // Complete if every input is now signed
@@ -3368,10 +3506,106 @@ bool CWallet::Lock()
             memory_cleanse(vMasterKey.data(), vMasterKey.size() * sizeof(decltype(vMasterKey)::value_type));
             vMasterKey.clear();
         }
+        for (auto& [_, data] : m_pqc_keydata) {
+            if (data.encrypted) {
+                ClearPQCPlainSecrets(data);
+            }
+        }
     }
 
     NotifyStatusChanged(this);
     return true;
+}
+
+bool CWallet::SetPQCKeyData(const XOnlyPubKey& program_q, const PQCKeyData& data)
+{
+    LOCK(cs_wallet);
+
+    if (!data.internal_key.IsValid() || data.internal_key.size() != 32) {
+        return false;
+    }
+
+    PQCKeyData memory_data{data};
+    memory_data.internal_pubkey = XOnlyPubKey{data.internal_key.GetPubKey()};
+    memory_data.internal_key_compressed = data.internal_key.IsCompressed();
+    if (HasEncryptionKeys()) {
+        if (vMasterKey.empty() || !EncryptPQCPlainSecrets(program_q, vMasterKey, memory_data)) {
+            return false;
+        }
+    }
+
+    const PQCKeyDataDisk disk_data{MakePQCKeyDataDisk(memory_data)};
+
+    WalletBatch batch{GetDatabase()};
+    if (!batch.WritePQCKeyData(program_q, disk_data)) {
+        return false;
+    }
+
+    m_pqc_keydata[program_q] = std::move(memory_data);
+    return true;
+}
+
+std::optional<CWallet::PQCKeyData> CWallet::GetPQCKeyData(const XOnlyPubKey& program_q) const
+{
+    LOCK(cs_wallet);
+    auto it = m_pqc_keydata.find(program_q);
+    if (it == m_pqc_keydata.end()) return std::nullopt;
+    return it->second;
+}
+
+bool CWallet::HasPQCKeyData() const
+{
+    LOCK(cs_wallet);
+    return !m_pqc_keydata.empty();
+}
+
+bool CWallet::EncryptPQCKeyData(const CKeyingMaterial& master_key, WalletBatch& batch)
+{
+    AssertLockHeld(cs_wallet);
+
+    for (auto& [program_q, data] : m_pqc_keydata) {
+        if (!data.encrypted && !EncryptPQCPlainSecrets(program_q, master_key, data)) {
+            return false;
+        }
+        if (!batch.WritePQCKeyData(program_q, MakePQCKeyDataDisk(data))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CWallet::UnlockPQCKeyData(const CKeyingMaterial& master_key)
+{
+    AssertLockHeld(cs_wallet);
+
+    for (auto& [program_q, data] : m_pqc_keydata) {
+        if (!data.encrypted || HasPQCPlainSecrets(data)) continue;
+
+        CKeyingMaterial internal_key_plain;
+        if (!DecryptSecret(master_key, data.crypted_internal_key, PQCSecretIV(program_q, /*purpose=*/0), internal_key_plain)) {
+            return false;
+        }
+        CKey internal_key;
+        internal_key.Set(internal_key_plain.begin(), internal_key_plain.end(), data.internal_key_compressed);
+        if (!internal_key.IsValid() || !(XOnlyPubKey{internal_key.GetPubKey()} == data.internal_pubkey)) {
+            return false;
+        }
+
+        CKeyingMaterial pqc_seckey_plain;
+        if (!DecryptSecret(master_key, data.crypted_pqc_seckey, PQCSecretIV(program_q, /*purpose=*/1), pqc_seckey_plain)) {
+            return false;
+        }
+
+        data.internal_key = std::move(internal_key);
+        data.pqc_seckey.assign(pqc_seckey_plain.begin(), pqc_seckey_plain.end());
+    }
+    return true;
+}
+
+void CWallet::LoadPQCKeyData(const XOnlyPubKey& program_q, const PQCKeyData& data)
+{
+    AssertLockHeld(cs_wallet);
+    m_pqc_keydata[program_q] = data;
 }
 
 bool CWallet::Unlock(const CKeyingMaterial& vMasterKeyIn)
@@ -3382,6 +3616,9 @@ bool CWallet::Unlock(const CKeyingMaterial& vMasterKeyIn)
             if (!spk_man_pair.second->CheckDecryptionKey(vMasterKeyIn)) {
                 return false;
             }
+        }
+        if (!UnlockPQCKeyData(vMasterKeyIn)) {
+            return false;
         }
         vMasterKey = vMasterKeyIn;
     }

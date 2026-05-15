@@ -328,6 +328,30 @@ private:
     // Local time that the tip block was received. Used to schedule wallet rebroadcasts.
     std::atomic<int64_t> m_best_block_time {0};
 
+public:
+    /**
+     * Experimental PQC (post-quantum) metadata store.
+     *
+     * This is intentionally minimal and meant for regtest experiments with
+     * custom witness v2 outputs.
+     */
+    struct PQCKeyData {
+        XOnlyPubKey internal_pubkey;          //!< Internal secp256k1 x-only pubkey, available while locked.
+        CKey internal_key;                 //!< Internal secp256k1 key (Taproot-style).
+        bool internal_key_compressed{true};   //!< Compression flag for the internal key.
+        uint8_t pqc_scheme_id{0};           //!< Stable PQC protocol scheme identifier.
+        std::vector<uint8_t> pqc_pubkey;   //!< PQC public key bytes.
+        std::vector<uint8_t> pqc_seckey;   //!< PQC secret key bytes (experimental).
+        std::vector<uint8_t> crypted_internal_key; //!< Encrypted internal key bytes.
+        std::vector<uint8_t> crypted_pqc_seckey; //!< Encrypted PQC secret key bytes.
+        bool encrypted{false};               //!< Secret material is stored encrypted on disk.
+    };
+
+private:
+
+    //! In-memory map: witness-program Q (32B x-only pubkey) -> PQCKeyData.
+    std::map<XOnlyPubKey, PQCKeyData> m_pqc_keydata GUARDED_BY(cs_wallet);
+
     // First created key time. Used to skip blocks prior to this time.
     // 'std::numeric_limits<int64_t>::max()' if wallet is blank.
     std::atomic<int64_t> m_birth_time{std::numeric_limits<int64_t>::max()};
@@ -469,6 +493,13 @@ public:
      */
     const std::string& GetName() const { return m_name; }
 
+    /** Store PQC metadata for a given witness program (32-byte x-only pubkey Q). */
+    bool SetPQCKeyData(const XOnlyPubKey& program_q, const PQCKeyData& data);
+    /** Retrieve PQC metadata for a given witness program (32-byte x-only pubkey Q). */
+    std::optional<PQCKeyData> GetPQCKeyData(const XOnlyPubKey& program_q) const;
+    /** Return true when the wallet already stores experimental PQC secret material. */
+    bool HasPQCKeyData() const;
+
     typedef std::map<unsigned int, CMasterKey> MasterKeyMap;
     MasterKeyMap mapMasterKeys;
     unsigned int nMasterKeyMaxID = 0;
@@ -587,6 +618,12 @@ public:
     void LoadAddressPreviouslySpent(const CTxDestination& dest) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     //! Appends payment request to destination.
     void LoadAddressReceiveRequest(const CTxDestination& dest, const std::string& id, const std::string& request) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Loads PQC metadata for a witness v2 program from persistent storage.
+    void LoadPQCKeyData(const XOnlyPubKey& program_q, const PQCKeyData& data) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Encrypts all in-wallet PQC secret records during encryptwallet.
+    bool EncryptPQCKeyData(const CKeyingMaterial& master_key, WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Decrypts encrypted PQC records into memory after wallet unlock.
+    bool UnlockPQCKeyData(const CKeyingMaterial& master_key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! Holds a timestamp at which point the wallet is scheduled (externally) to be relocked. Caller must arrange for actual relocking to occur via Lock().
     int64_t nRelockTime GUARDED_BY(cs_wallet){0};

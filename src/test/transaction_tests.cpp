@@ -1319,4 +1319,30 @@ BOOST_AUTO_TEST_CASE(spends_witness_prog)
     }
 }
 
+BOOST_AUTO_TEST_CASE(are_inputs_standard_pqc_witness_v2)
+{
+    CCoinsView coins_dummy;
+    CCoinsViewCache coins(&coins_dummy);
+    CKey key;
+    key.MakeNewKey(true);
+
+    CMutableTransaction tx_create{}, tx_spend{};
+    tx_create.vout.emplace_back(1 * COIN, CScript{});
+    tx_spend.vin.emplace_back(Txid{}, 0);
+    tx_spend.vout.emplace_back(1 * COIN - 1000, CScript{});
+
+    const auto program{ToByteVector(XOnlyPubKey{key.GetPubKey()})};
+
+    tx_create.vout[0].scriptPubKey = GetScriptForDestination(WitnessUnknown{2, program});
+    tx_spend.vin[0].prevout.hash = tx_create.GetHash();
+    AddCoins(coins, CTransaction{tx_create}, 0, false);
+    BOOST_CHECK(!::AreInputsStandard(CTransaction{tx_spend}, coins));
+    BOOST_CHECK(::AreInputsStandard(CTransaction{tx_spend}, coins, /*enable_pqc_v2=*/true));
+
+    tx_create.vout[0].scriptPubKey = GetScriptForDestination(WitnessUnknown{3, program});
+    tx_spend.vin[0].prevout.hash = tx_create.GetHash();
+    AddCoins(coins, CTransaction{tx_create}, 0, false);
+    BOOST_CHECK(!::AreInputsStandard(CTransaction{tx_spend}, coins, /*enable_pqc_v2=*/true));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

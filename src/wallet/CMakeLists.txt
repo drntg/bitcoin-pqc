@@ -34,6 +34,9 @@ add_library(bitcoin_wallet STATIC EXCLUDE_FROM_ALL
   walletdb.cpp
   walletutil.cpp
 )
+
+target_sources(bitcoin_wallet PRIVATE rpc/pqc.cpp)
+
 target_link_libraries(bitcoin_wallet
   PRIVATE
     core_interface
@@ -44,3 +47,4 @@ target_link_libraries(bitcoin_wallet
     Boost::headers
     $<TARGET_NAME_IF_EXISTS:USDT::headers>
 )
+

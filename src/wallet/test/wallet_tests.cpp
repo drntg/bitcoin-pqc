@@ -349,6 +349,44 @@ BOOST_FIXTURE_TEST_CASE(LoadReceiveRequests, TestingSetup)
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(LoadPQCMetadata, TestingSetup)
+{
+    for (DatabaseFormat format : DATABASE_FORMATS) {
+        const std::string name{strprintf("pqc-metadata-%i", format)};
+
+        CWallet::PQCKeyData expected;
+        expected.internal_key = GenerateRandomKey(/*compressed=*/true);
+        expected.pqc_scheme_id = 16;
+        expected.pqc_pubkey = std::vector<uint8_t>(40, 0x11);
+        expected.pqc_pubkey.front() = 0xAA;
+        expected.pqc_pubkey.back() = 0x55;
+        expected.pqc_seckey = std::vector<uint8_t>(96, 0x22);
+        expected.pqc_seckey.front() = 0xCC;
+        expected.pqc_seckey.back() = 0x33;
+
+        const XOnlyPubKey program_q{GenerateRandomKey(/*compressed=*/true).GetPubKey()};
+
+        TestLoadWallet(name, format, [&](std::shared_ptr<CWallet> wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            BOOST_CHECK(wallet->SetPQCKeyData(program_q, expected));
+            auto loaded = wallet->GetPQCKeyData(program_q);
+            BOOST_REQUIRE(loaded.has_value());
+            BOOST_CHECK(loaded->internal_key == expected.internal_key);
+            BOOST_CHECK_EQUAL(loaded->pqc_scheme_id, expected.pqc_scheme_id);
+            BOOST_CHECK_EQUAL_COLLECTIONS(loaded->pqc_pubkey.begin(), loaded->pqc_pubkey.end(), expected.pqc_pubkey.begin(), expected.pqc_pubkey.end());
+            BOOST_CHECK_EQUAL_COLLECTIONS(loaded->pqc_seckey.begin(), loaded->pqc_seckey.end(), expected.pqc_seckey.begin(), expected.pqc_seckey.end());
+        });
+
+        TestLoadWallet(name, format, [&](std::shared_ptr<CWallet> wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            auto loaded = wallet->GetPQCKeyData(program_q);
+            BOOST_REQUIRE(loaded.has_value());
+            BOOST_CHECK(loaded->internal_key == expected.internal_key);
+            BOOST_CHECK_EQUAL(loaded->pqc_scheme_id, expected.pqc_scheme_id);
+            BOOST_CHECK_EQUAL_COLLECTIONS(loaded->pqc_pubkey.begin(), loaded->pqc_pubkey.end(), expected.pqc_pubkey.begin(), expected.pqc_pubkey.end());
+            BOOST_CHECK_EQUAL_COLLECTIONS(loaded->pqc_seckey.begin(), loaded->pqc_seckey.end(), expected.pqc_seckey.begin(), expected.pqc_seckey.end());
+        });
+    }
+}
+
 class ListCoinsTestingSetup : public TestChain100Setup
 {
 public:

@@ -49,6 +49,7 @@ const std::string NAME{"name"};
 const std::string OLD_KEY{"wkey"};
 const std::string ORDERPOSNEXT{"orderposnext"};
 const std::string POOL{"pool"};
+const std::string PQC{"pqc"};
 const std::string PURPOSE{"purpose"};
 const std::string SETTINGS{"settings"};
 const std::string TX{"tx"};
@@ -293,6 +294,11 @@ bool WalletBatch::WriteLockedUTXO(const COutPoint& output)
 bool WalletBatch::EraseLockedUTXO(const COutPoint& output)
 {
     return EraseIC(std::make_pair(DBKeys::LOCKED_UTXO, std::make_pair(output.hash, output.n)));
+}
+
+bool WalletBatch::WritePQCKeyData(const XOnlyPubKey& program_q, const PQCKeyDataDisk& data)
+{
+    return WriteIC(std::make_pair(DBKeys::PQC, program_q), data);
 }
 
 bool LoadKey(CWallet* pwallet, DataStream& ssKey, DataStream& ssValue, std::string& strErr)
@@ -1112,6 +1118,64 @@ static DBErrors LoadDecryptionKeys(CWallet* pwallet, DatabaseBatch& batch) EXCLU
     return mkey_res.m_result;
 }
 
+static DBErrors LoadPQCRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
+{
+    AssertLockHeld(pwallet->cs_wallet);
+
+    LoadResult pqc_res = LoadRecords(pwallet, batch, DBKeys::PQC,
+        [] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet) {
+            XOnlyPubKey program_q;
+            key >> program_q;
+
+            PQCKeyDataDisk disk_data;
+            value >> disk_data;
+            if (disk_data.version != PQCKeyDataDisk::VERSION_PLAINTEXT_LEGACY &&
+                disk_data.version != PQCKeyDataDisk::CURRENT_VERSION) {
+                err = "Error reading wallet database: unsupported PQC metadata version";
+                return DBErrors::CORRUPT;
+            }
+
+            CWallet::PQCKeyData wallet_data;
+            wallet_data.internal_key_compressed = disk_data.internal_key_compressed;
+            wallet_data.pqc_scheme_id = disk_data.pqc_scheme_id;
+            wallet_data.pqc_pubkey = std::move(disk_data.pqc_pubkey);
+            if (disk_data.version == PQCKeyDataDisk::VERSION_PLAINTEXT_LEGACY) {
+                wallet_data.internal_key.Set(disk_data.internal_key.begin(), disk_data.internal_key.end(), disk_data.internal_key_compressed);
+                if (!wallet_data.internal_key.IsValid()) {
+                    err = "Error reading wallet database: invalid PQC internal key";
+                    return DBErrors::CORRUPT;
+                }
+                wallet_data.internal_pubkey = XOnlyPubKey{wallet_data.internal_key.GetPubKey()};
+                wallet_data.pqc_seckey = std::move(disk_data.pqc_seckey);
+            } else {
+                wallet_data.internal_pubkey = XOnlyPubKey{std::span<const unsigned char>{disk_data.internal_pubkey.data(), disk_data.internal_pubkey.size()}};
+                if (!wallet_data.internal_pubkey.IsFullyValid()) {
+                    err = "Error reading wallet database: invalid PQC internal pubkey";
+                    return DBErrors::CORRUPT;
+                }
+                wallet_data.encrypted = (disk_data.flags & PQCKeyDataDisk::FLAG_CRYPTED) != 0;
+                if (wallet_data.encrypted) {
+                    wallet_data.crypted_internal_key = std::move(disk_data.crypted_internal_key);
+                    wallet_data.crypted_pqc_seckey = std::move(disk_data.crypted_pqc_seckey);
+                    if (wallet_data.crypted_internal_key.empty() || wallet_data.crypted_pqc_seckey.empty()) {
+                        err = "Error reading wallet database: missing encrypted PQC secret material";
+                        return DBErrors::CORRUPT;
+                    }
+                } else {
+                    wallet_data.internal_key.Set(disk_data.internal_key.begin(), disk_data.internal_key.end(), disk_data.internal_key_compressed);
+                    if (!wallet_data.internal_key.IsValid() || !(XOnlyPubKey{wallet_data.internal_key.GetPubKey()} == wallet_data.internal_pubkey)) {
+                        err = "Error reading wallet database: invalid PQC internal key";
+                        return DBErrors::CORRUPT;
+                    }
+                    wallet_data.pqc_seckey = std::move(disk_data.pqc_seckey);
+                }
+            }
+            pwallet->LoadPQCKeyData(program_q, wallet_data);
+            return DBErrors::LOAD_OK;
+        });
+    return pqc_res.m_result;
+}
+
 DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
 {
     DBErrors result = DBErrors::LOAD_OK;
@@ -1157,6 +1221,9 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
 
         // Load tx records
         result = std::max(LoadTxRecords(pwallet, *m_batch, any_unordered), result);
+
+        // Load experimental PQC witness v2 wallet metadata.
+        result = std::max(LoadPQCRecords(pwallet, *m_batch), result);
     } catch (std::runtime_error& e) {
         // Exceptions that can be ignored or treated as non-critical are handled by the individual loading functions.
         // Any uncaught exceptions will be caught here and treated as critical.

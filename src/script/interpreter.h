@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <array>
 #include <vector>
 
 class CPubKey;
@@ -135,6 +136,9 @@ enum class script_verify_flag_name : uint8_t {
     //
     SCRIPT_VERIFY_TAPROOT,
 
+    // Experimental witness v2 PQC validation in this research fork.
+    SCRIPT_VERIFY_EXPERIMENTAL_PQC,
+
     // Making unknown Taproot leaf versions non-standard
     //
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION,
@@ -193,9 +197,56 @@ struct PrecomputedTransactionData
     template <class T>
     void Init(const T& tx, std::vector<CTxOut>&& spent_outputs, bool force = false);
 
+    /** Initialize precomputation for experimental sighash modes which intentionally reuse
+     *  Taproot-style (BIP341) signing over non-witness-v1 spends (e.g. experimental PQC witness v2).
+     *
+     *  This is a signing-time helper: it ensures spent outputs are provided and Taproot caches are
+     *  computed so SignatureHashSchnorr(..., SigVersion::TAPROOT, ..., MissingDataBehavior::FAIL)
+     *  has all required data.
+     */
+    template <class T>
+    void InitPqcTaproot(const T& tx, std::vector<CTxOut>&& spent_outputs);
     template <class T>
     explicit PrecomputedTransactionData(const T& tx);
 };
+
+/** Experimental PQC witness program shape used by this research fork. */
+static constexpr int EXPERIMENTAL_PQC_WITNESS_VERSION{2};
+static constexpr size_t EXPERIMENTAL_PQC_WITNESS_PROGRAM_SIZE{32};
+
+/** Shared recognizer for the native witness program form used by this experiment. */
+bool IsExperimentalPQCWitnessProgram(int witversion, std::span<const unsigned char> witness_program, bool is_p2sh = false);
+
+/** ScriptPubKey overload for code paths that start from the prevout script. */
+bool IsExperimentalPQCWitnessProgram(const CScript& script_pub_key, bool is_p2sh = false);
+
+static constexpr uint8_t PQC_COMMITMENT_VERSION{1};
+static constexpr uint8_t PQC_COMMITMENT_KEY_ENCODING_VERSION{0};
+static constexpr uint8_t PQC_COMMITMENT_FLAGS_NONE{0};
+static constexpr size_t PQC_COMMITMENT_HASH_SIZE{32};
+static constexpr size_t PQC_COMMITMENT_EXTENSION_ROOT_SIZE{32};
+static constexpr size_t PQC_COMMITMENT_ENVELOPE_SIZE{68};
+
+struct PQCCommitmentEnvelope {
+    uint8_t commitment_version{PQC_COMMITMENT_VERSION};
+    uint8_t scheme_id{0};
+    uint8_t flags{PQC_COMMITMENT_FLAGS_NONE};
+    bool extension_root_present{false};
+    uint256 key_commitment;
+    uint256 extension_root;
+};
+
+/** Hash the canonical public key encoding used inside the PQC commitment envelope. */
+uint256 ComputePQCKeyCommitment(std::span<const uint8_t> pqc_pubkey);
+
+/** Build the structured commitment envelope used by the experimental PQC witness v2 path. */
+PQCCommitmentEnvelope BuildPQCCommitmentEnvelope(uint8_t scheme_id, std::span<const uint8_t> pqc_pubkey, uint8_t flags = PQC_COMMITMENT_FLAGS_NONE, const std::optional<uint256>& extension_root = std::nullopt);
+
+/** Serialize the structured commitment envelope into its fixed-width payload. */
+std::array<unsigned char, PQC_COMMITMENT_ENVELOPE_SIZE> SerializePQCCommitmentEnvelope(const PQCCommitmentEnvelope& envelope);
+
+/** Shared commitment construction for the experimental PQC witness v2 path. */
+uint256 ComputePQCCommitment(uint8_t scheme_id, std::span<const uint8_t> pqc_pubkey, uint8_t flags = PQC_COMMITMENT_FLAGS_NONE, const std::optional<uint256>& extension_root = std::nullopt);
 
 enum class SigVersion
 {
@@ -229,6 +280,11 @@ struct ScriptExecutionData
     //! How much validation weight is left (decremented for every successful non-empty signature check).
     int64_t m_validation_weight_left;
 
+
+    //! Whether m_sighash is initialized (stores the last computed Schnorr sighash).
+    bool m_sighash_init = false;
+    //! Last computed sighash (Taproot/Tapscript). Useful for experimental extensions.
+    uint256 m_sighash;
     //! The hash of the corresponding output
     std::optional<uint256> m_output_hash;
 };
@@ -386,3 +442,4 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum();
 std::vector<std::string> GetScriptFlagNames(script_verify_flags flags);
 
 #endif // BITCOIN_SCRIPT_INTERPRETER_H
+

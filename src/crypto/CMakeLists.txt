@@ -58,3 +58,8 @@ if(HAVE_ARM_SHANI)
     COMPILE_OPTIONS ${ARM_SHANI_CXXFLAGS}
   )
 endif()
+
+
+target_sources(bitcoin_crypto PRIVATE pqc.cpp)
+
+target_link_libraries(bitcoin_crypto PRIVATE OQS::oqs)

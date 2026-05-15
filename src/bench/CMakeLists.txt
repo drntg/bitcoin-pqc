@@ -56,6 +56,8 @@ add_executable(bench_bitcoin
   verify_script.cpp
 )
 
+target_sources(bench_bitcoin PRIVATE pqc.cpp)
+
 add_windows_application_manifest(bench_bitcoin)
 
 include(TargetDataSources)

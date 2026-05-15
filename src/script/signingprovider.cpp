@@ -52,6 +52,11 @@ bool HidingSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tap
 {
     return m_provider->GetTaprootBuilder(output_key, builder);
 }
+bool HidingSigningProvider::GetPQCSigningData(const XOnlyPubKey& output_key, PQCSigningData& data) const
+{
+    if (m_hide_secret) return false;
+    return m_provider->GetPQCSigningData(output_key, data);
+}
 std::vector<CPubKey> HidingSigningProvider::GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const
 {
     if (m_hide_origin) return {};
@@ -106,6 +111,10 @@ bool FlatSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tapro
 {
     return LookupHelper(tr_trees, output_key, builder);
 }
+bool FlatSigningProvider::GetPQCSigningData(const XOnlyPubKey& output_key, PQCSigningData& data) const
+{
+    return LookupHelper(pqc_data, output_key, data);
+}
 
 std::vector<CPubKey> FlatSigningProvider::GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const
 {
@@ -148,6 +157,7 @@ FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)
     keys.merge(b.keys);
     origins.merge(b.origins);
     tr_trees.merge(b.tr_trees);
+    pqc_data.merge(b.pqc_data);
     aggregate_pubkeys.merge(b.aggregate_pubkeys);
     // We shouldn't be merging 2 different sessions, just overwrite with b's sessions.
     if (!musig2_secnonces) musig2_secnonces = b.musig2_secnonces;

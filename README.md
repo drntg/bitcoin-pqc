@@ -1,3 +1,66 @@
+# Bitcoin-PQC
+
+**Post-quantum cryptography integration for Bitcoin via witness version 2.** A Bitcoin Core fork that adds hybrid Schnorr + post-quantum digital signatures to consensus and validation, developed as a diploma thesis at the Faculty of Informatics, Masaryk University, 2026.
+
+This fork claims **witness version 2** — the same extension mechanism used by SegWit (v0) and Taproot (v1) — and supports four post-quantum signature schemes:
+
+- **Dilithium2** (NIST: ML-DSA-44)
+- **Falcon-512** (NIST: FN-DSA-512)
+- **MAYO-1**
+- **SPHINCS+-SHA2-128f-simple** (NIST: SLH-DSA-SHA2-128f)
+
+Each spend pairs a classical Schnorr signature over the tweaked Taproot key with a PQC signature over the same `sighash`, so the security of an output depends on both primitives at once. Pre-activation nodes treat the new outputs as anyone-can-spend; upgraded nodes enforce the full hybrid validation rules. The integration is wired through the wallet, PSBT signing flow, mempool policy, and consensus validation, with a buried deployment for regtest activation.
+
+## Thesis
+
+|   |   |
+|---|---|
+| **Title** | Post-Quantum Cryptography in Bitcoin |
+| **Author** | David Fíža |
+| **Institution** | Masaryk University, Faculty of Informatics |
+| **Year** | 2026 |
+| **Supervisor** | Mgr. Marek Sýs, Ph.D. |
+| **Thesis snapshot** | commit [`bfcb72f1`](https://github.com/drntg/bitcoin-pqc/commit/bfcb72f106ba2c63d76be173a4c860c5a0bf8beb) |
+
+## Building
+
+This fork follows the standard Bitcoin Core build process and additionally depends on **[liboqs 0.12.0](https://github.com/open-quantum-safe/liboqs/releases/tag/0.12.0)** for PQC primitives. Install liboqs first:
+
+```bash
+git clone --branch 0.12.0 https://github.com/open-quantum-safe/liboqs
+cd liboqs
+cmake -B build -DBUILD_SHARED_LIBS=ON -DOQS_BUILD_ONLY_LIB=ON
+cmake --build build --parallel
+sudo cmake --install build
+```
+
+Then build Bitcoin-PQC:
+
+```bash
+cmake -B build -DBUILD_BENCH=ON -DENABLE_WALLET=ON -DBUILD_GUI=OFF
+cmake --build build --parallel
+```
+
+See [`doc/build-unix.md`](doc/build-unix.md) for full Bitcoin Core build instructions.
+
+## Benchmarks
+
+The benchmark pipeline lives in [`contrib/pqc-bench/`](contrib/pqc-bench/). To reproduce the thesis numbers:
+
+```bash
+RUN_PROFILE=full REPEATS=10 ./contrib/pqc-bench/run_all.sh
+```
+
+The aggregated run referenced in the thesis is in [`bench-results/20260329T165120Z/`](bench-results/20260329T165120Z/).
+
+## License
+
+Bitcoin Core is released under the MIT license (see [COPYING](COPYING)). The post-quantum cryptography additions in this fork follow the same license.
+
+---
+
+# Original Bitcoin Core README
+
 Bitcoin Core integration/staging tree
 =====================================
 

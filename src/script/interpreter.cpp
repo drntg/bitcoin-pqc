@@ -8,6 +8,7 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
+#include <crypto/pqc.h>
 #include <pubkey.h>
 #include <script/script.h>
 #include <tinyformat.h>
@@ -1456,6 +1457,19 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
 }
 
 template <class T>
+void PrecomputedTransactionData::InitPqcTaproot(const T& txTo, std::vector<CTxOut>&& spent_outputs)
+{
+    // Force precomputation at signing time and ensure Taproot caches are available even when the
+    // spent output is not a native witness-v1 program (e.g. experimental witness v2 PQC spends).
+    Init(txTo, std::move(spent_outputs), /*force=*/true);
+    if (m_spent_outputs_ready && !m_bip341_taproot_ready) {
+        // Compute the BIP341 single-SHA256 caches required by Taproot-style sighash.
+        m_spent_amounts_single_hash = GetSpentAmountsSHA256(m_spent_outputs);
+        m_spent_scripts_single_hash = GetSpentScriptsSHA256(m_spent_outputs);
+        m_bip341_taproot_ready = true;
+    }
+}
+template <class T>
 PrecomputedTransactionData::PrecomputedTransactionData(const T& txTo)
 {
     Init(txTo, {});
@@ -1464,12 +1478,89 @@ PrecomputedTransactionData::PrecomputedTransactionData(const T& txTo)
 // explicit instantiation
 template void PrecomputedTransactionData::Init(const CTransaction& txTo, std::vector<CTxOut>&& spent_outputs, bool force);
 template void PrecomputedTransactionData::Init(const CMutableTransaction& txTo, std::vector<CTxOut>&& spent_outputs, bool force);
+template void PrecomputedTransactionData::InitPqcTaproot(const CTransaction& txTo, std::vector<CTxOut>&& spent_outputs);
+template void PrecomputedTransactionData::InitPqcTaproot(const CMutableTransaction& txTo, std::vector<CTxOut>&& spent_outputs);
 template PrecomputedTransactionData::PrecomputedTransactionData(const CTransaction& txTo);
 template PrecomputedTransactionData::PrecomputedTransactionData(const CMutableTransaction& txTo);
 
 const HashWriter HASHER_TAPSIGHASH{TaggedHash("TapSighash")};
 const HashWriter HASHER_TAPLEAF{TaggedHash("TapLeaf")};
 const HashWriter HASHER_TAPBRANCH{TaggedHash("TapBranch")};
+// NOTE: PQCCommit is used by the experimental PQC witness v2 integration.
+// HashWriter instances are stateful; create them locally when hashing.
+
+bool IsExperimentalPQCWitnessProgram(int witversion, std::span<const unsigned char> witness_program, bool is_p2sh)
+{
+    return !is_p2sh &&
+           witversion == EXPERIMENTAL_PQC_WITNESS_VERSION &&
+           witness_program.size() == EXPERIMENTAL_PQC_WITNESS_PROGRAM_SIZE;
+}
+
+bool IsExperimentalPQCWitnessProgram(const CScript& script_pub_key, bool is_p2sh)
+{
+    int witness_version;
+    std::vector<unsigned char> witness_program;
+    return script_pub_key.IsWitnessProgram(witness_version, witness_program) &&
+           IsExperimentalPQCWitnessProgram(witness_version, witness_program, is_p2sh);
+}
+
+namespace {
+std::array<unsigned char, 4> WriteBE32(uint32_t value)
+{
+    return {
+        static_cast<unsigned char>((value >> 24) & 0xff),
+        static_cast<unsigned char>((value >> 16) & 0xff),
+        static_cast<unsigned char>((value >> 8) & 0xff),
+        static_cast<unsigned char>(value & 0xff),
+    };
+}
+} // namespace
+
+uint256 ComputePQCKeyCommitment(std::span<const uint8_t> pqc_pubkey)
+{
+    const auto encoded_len = WriteBE32(pqc_pubkey.size());
+    CSHA256 hasher;
+    const unsigned char encoding_version{PQC_COMMITMENT_KEY_ENCODING_VERSION};
+    hasher.Write(&encoding_version, 1);
+    hasher.Write(encoded_len.data(), encoded_len.size());
+    hasher.Write(pqc_pubkey.data(), pqc_pubkey.size());
+    uint256 key_commitment;
+    hasher.Finalize(key_commitment.begin());
+    return key_commitment;
+}
+
+PQCCommitmentEnvelope BuildPQCCommitmentEnvelope(uint8_t scheme_id, std::span<const uint8_t> pqc_pubkey, uint8_t flags, const std::optional<uint256>& extension_root)
+{
+    return PQCCommitmentEnvelope{
+        .commitment_version = PQC_COMMITMENT_VERSION,
+        .scheme_id = scheme_id,
+        .flags = flags,
+        .extension_root_present = extension_root.has_value(),
+        .key_commitment = ComputePQCKeyCommitment(pqc_pubkey),
+        .extension_root = extension_root.value_or(uint256{}),
+    };
+}
+
+std::array<unsigned char, PQC_COMMITMENT_ENVELOPE_SIZE> SerializePQCCommitmentEnvelope(const PQCCommitmentEnvelope& envelope)
+{
+    std::array<unsigned char, PQC_COMMITMENT_ENVELOPE_SIZE> payload{};
+    payload[0] = envelope.commitment_version;
+    payload[1] = envelope.scheme_id;
+    payload[2] = envelope.flags;
+    payload[3] = envelope.extension_root_present ? 0x01 : 0x00;
+    std::copy(envelope.key_commitment.begin(), envelope.key_commitment.end(), payload.begin() + 4);
+    const uint256 extension_root = envelope.extension_root_present ? envelope.extension_root : uint256{};
+    std::copy(extension_root.begin(), extension_root.end(), payload.begin() + 4 + PQC_COMMITMENT_HASH_SIZE);
+    return payload;
+}
+
+uint256 ComputePQCCommitment(uint8_t scheme_id, std::span<const uint8_t> pqc_pubkey, uint8_t flags, const std::optional<uint256>& extension_root)
+{
+    const auto payload = SerializePQCCommitmentEnvelope(BuildPQCCommitmentEnvelope(scheme_id, pqc_pubkey, flags, extension_root));
+    HashWriter hw_commit{TaggedHash("PQCCommit")};
+    hw_commit.write(std::as_bytes(std::span{payload}));
+    return hw_commit.GetSHA256();
+}
 
 static bool HandleMissingData(MissingDataBehavior mdb)
 {
@@ -1741,7 +1832,9 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(std::span<cons
     if (!SignatureHashSchnorr(sighash, execdata, *txTo, nIn, hashtype, sigversion, *this->txdata, m_mdb)) {
         return set_error(serror, SCRIPT_ERR_SCHNORR_SIG_HASHTYPE);
     }
-    if (!VerifySchnorrSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SCHNORR_SIG);
+        execdata.m_sighash = sighash;
+    execdata.m_sighash_init = true;
+if (!VerifySchnorrSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SCHNORR_SIG);
     return true;
 }
 
@@ -1991,6 +2084,71 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             }
             return set_success(serror);
         }
+    } else if (IsExperimentalPQCWitnessProgram(witversion, program, is_p2sh)) {
+        // EXPERIMENTAL PQC v2: 32-byte non-P2SH witness v2 program (x-only output pubkey Q)
+        // Witness stack format (key-path only):
+        //   0: schnorr_sig (64 or 65 bytes, BIP340/BIP341)
+        //   1: internal_key (32 bytes x-only pubkey P)
+        //   2: pqc_scheme_id (1 byte)
+        //   3: pqc_pubkey (bytes)
+        //   4: pqc_signature (bytes)
+        //
+        // Parity of P+t·G is always 0 by key-generation convention (enforced at address creation),
+        // so it is implicit and not transmitted in the witness.
+        //
+        // NOTE: PQC verification uses an experimental placeholder scheme in crypto/pqc.*.
+        if (!(flags & SCRIPT_VERIFY_TAPROOT)) return set_success(serror);
+        if (!(flags & SCRIPT_VERIFY_EXPERIMENTAL_PQC)) return set_success(serror);
+
+        std::span stack{witness.stack};
+        if (stack.size() != 5) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+
+        // This experimental witness v2 program reuses Taproot (BIP341) sighash semantics, which require
+        // ScriptExecutionData annex state to be initialized. Annex is not supported for PQC v2.
+        execdata.m_annex_present = false;
+        execdata.m_annex_init = true;
+
+        // 0) Verify Schnorr signature against Q (= program) first; this also computes execdata.m_sighash.
+        if (!checker.CheckSchnorrSignature(stack[0], program, SigVersion::TAPROOT, execdata, serror)) {
+            return false; // serror is set
+        }
+        if (!execdata.m_sighash_init) return set_error(serror, SCRIPT_ERR_SCHNORR_SIG);
+
+        // 1) Parse internal key P
+        if (stack[1].size() != 32) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        const XOnlyPubKey p{stack[1]};
+
+        // 2) PQC scheme id
+        if (stack[2].size() != 1) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        const uint8_t pqc_scheme_id = stack[2][0];
+
+        // 3) PQC pubkey and signature
+        std::span<const uint8_t> pqc_pubkey{stack[3]};
+        std::span<const uint8_t> pqc_sig{stack[4]};
+
+        const auto lim = pqc::GetLimits(pqc_scheme_id);
+        if (!lim.has_value()) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        if (pqc_pubkey.size() < lim->pubkey_min || pqc_pubkey.size() > lim->pubkey_max ||
+            pqc_sig.size() < lim->sig_min || pqc_sig.size() > lim->sig_max) {
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        }
+
+        // 5) Compute commitment merkle_root = TaggedHash("PQCCommit", versioned_envelope)
+        const uint256 commit = ComputePQCCommitment(pqc_scheme_id, pqc_pubkey);
+
+        // 6) Verify that Q matches tweaked P with commit (parity always 0 by convention).
+        const XOnlyPubKey q{program};
+        if (!q.CheckTapTweak(p, commit, /*parity=*/false)) {
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        }
+
+        // 7) Verify PQC signature over the Taproot sighash.
+        const auto msg = std::span<const uint8_t>{execdata.m_sighash.begin(), execdata.m_sighash.size()};
+        if (!pqc::Verify(pqc_scheme_id, pqc_pubkey, pqc_sig, msg)) {
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        }
+
+        return set_success(serror);
     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
         return true;
     } else {
@@ -2191,6 +2349,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(WITNESS_PUBKEYTYPE),
         FLAG_NAME(CONST_SCRIPTCODE),
         FLAG_NAME(TAPROOT),
+        FLAG_NAME(EXPERIMENTAL_PQC),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
@@ -2217,3 +2376,9 @@ std::vector<std::string> GetScriptFlagNames(script_verify_flags flags)
     }
     return res;
 }
+
+
+
+
+
+

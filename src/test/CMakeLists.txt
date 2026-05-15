@@ -137,6 +137,8 @@ add_executable(test_bitcoin
   validationinterface_tests.cpp
   versionbits_tests.cpp
 )
+target_sources(test_bitcoin PRIVATE pqc_tests.cpp)
+
 
 include(TargetDataSources)
 target_json_data_sources(test_bitcoin
@@ -218,3 +220,4 @@ endfunction()
 add_all_test_targets()
 
 install_binary_component(test_bitcoin INTERNAL)
+

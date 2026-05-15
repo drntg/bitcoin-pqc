@@ -6,6 +6,7 @@
 #define BITCOIN_PSBT_H
 
 #include <common/types.h>
+#include <key.h>
 #include <node/transaction.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
@@ -23,6 +24,15 @@ enum class TransactionError;
 } // namespace node
 
 using common::PSBTError;
+
+struct PSBTInput;
+
+struct PQCPSBTSigningData
+{
+    XOnlyPubKey internal_pubkey;
+    uint8_t pqc_scheme_id{0};
+    std::vector<uint8_t> pqc_pubkey;
+};
 
 // Magic bytes
 static constexpr uint8_t PSBT_MAGIC_BYTES[5] = {'p', 's', 'b', 't', 0xff};
@@ -865,6 +875,9 @@ struct PSBTInput
         Unserialize(s);
     }
 };
+
+void SetPQCPSBTInputData(PSBTInput& input, const PQCPSBTSigningData& data);
+std::optional<PQCPSBTSigningData> GetPQCPSBTInputData(const PSBTInput& input);
 
 /** A structure for PSBTs which contains per output information */
 struct PSBTOutput

@@ -32,7 +32,8 @@ const std::string UA_NAME("Satoshi");
 //   - "// No build information available", if proper git information is not available
 
 // git will expand the next line to "#define GIT_COMMIT_ID ..." inside archives:
-//$Format:%n#define GIT_COMMIT_ID "%H"$
+//
+#define GIT_COMMIT_ID "3a8b4e89f6db024e82f897cb88b1cbd00a0941cf"
 
 #ifdef BUILD_GIT_TAG
     #define BUILD_DESC BUILD_GIT_TAG

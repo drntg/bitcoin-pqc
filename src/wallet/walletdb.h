@@ -12,6 +12,7 @@
 #include <wallet/db.h>
 #include <wallet/walletutil.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -76,6 +77,7 @@ extern const std::string NAME;
 extern const std::string OLD_KEY;
 extern const std::string ORDERPOSNEXT;
 extern const std::string POOL;
+extern const std::string PQC;
 extern const std::string PURPOSE;
 extern const std::string SETTINGS;
 extern const std::string TX;
@@ -177,6 +179,35 @@ public:
     }
 };
 
+/** Experimental PQC metadata persisted per witness v2 program key. */
+struct PQCKeyDataDisk
+{
+    static constexpr uint8_t VERSION_PLAINTEXT_LEGACY{1};
+    static constexpr uint8_t CURRENT_VERSION{2};
+    static constexpr uint8_t FLAG_CRYPTED{1 << 0};
+
+    uint8_t version{CURRENT_VERSION};
+    uint8_t flags{0};
+    std::array<uint8_t, 32> internal_pubkey{};
+    std::array<uint8_t, 32> internal_key{};
+    bool internal_key_compressed{true};
+    uint8_t pqc_scheme_id{0};
+    std::vector<uint8_t> pqc_pubkey;
+    std::vector<uint8_t> pqc_seckey;
+    std::vector<uint8_t> crypted_internal_key;
+    std::vector<uint8_t> crypted_pqc_seckey;
+
+    SERIALIZE_METHODS(PQCKeyDataDisk, obj)
+    {
+        READWRITE(obj.version);
+        if (obj.version == VERSION_PLAINTEXT_LEGACY) {
+            READWRITE(obj.internal_key, obj.internal_key_compressed, obj.pqc_scheme_id, obj.pqc_pubkey, obj.pqc_seckey);
+        } else {
+            READWRITE(obj.flags, obj.internal_pubkey, obj.internal_key_compressed, obj.pqc_scheme_id, obj.pqc_pubkey, obj.pqc_seckey, obj.crypted_internal_key, obj.crypted_pqc_seckey);
+        }
+    }
+};
+
 struct DbTxnListener
 {
     std::function<void()> on_commit, on_abort;
@@ -254,6 +285,8 @@ public:
 
     bool WriteLockedUTXO(const COutPoint& output);
     bool EraseLockedUTXO(const COutPoint& output);
+
+    bool WritePQCKeyData(const XOnlyPubKey& program_q, const PQCKeyDataDisk& data);
 
     bool WriteAddressPreviouslySpent(const CTxDestination& dest, bool previously_spent);
     bool WriteAddressReceiveRequest(const CTxDestination& dest, const std::string& id, const std::string& receive_request);

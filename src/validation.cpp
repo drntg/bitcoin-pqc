@@ -196,6 +196,7 @@ std::optional<std::vector<int>> CalculatePrevHeights(
     }
     return prev_heights;
 }
+
 } // namespace
 
 std::optional<LockPoints> CalculateLockPointsAtTip(
@@ -893,12 +894,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false; // state filled in by CheckTxInputs
     }
 
-    if (m_pool.m_opts.require_standard && !AreInputsStandard(tx, m_view)) {
+    const bool enable_pqc_v2_policy = DeploymentActiveAfter(
+        m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQC);
+    if (m_pool.m_opts.require_standard && !AreInputsStandard(tx, m_view, enable_pqc_v2_policy)) {
         return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs");
     }
 
     // Check for non-standard witnesses.
-    if (tx.HasWitness() && m_pool.m_opts.require_standard && !IsWitnessStandard(tx, m_view)) {
+    if (tx.HasWitness() && m_pool.m_opts.require_standard && !IsWitnessStandard(tx, m_view, enable_pqc_v2_policy)) {
         return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-nonstandard");
     }
 
@@ -1136,7 +1139,10 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    constexpr script_verify_flags scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    script_verify_flags scriptVerifyFlags{STANDARD_SCRIPT_VERIFY_FLAGS};
+    if (DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQC)) {
+        scriptVerifyFlags |= SCRIPT_VERIFY_EXPERIMENTAL_PQC;
+    }
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -2090,7 +2096,21 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
             assert(!coin.IsSpent());
             spent_outputs.emplace_back(coin.out);
         }
-        txdata.Init(tx, std::move(spent_outputs));
+        // For experimental witness v2 programs that reuse Taproot (BIP341) sighash/Schnorr semantics,
+        // we must ensure BIP341 precomputation is available. The default heuristic only prepares it for
+        // v1 (OP_1) outputs, so we explicitly force precompute when spending a v2 32-byte witness program.
+        bool force_bip341{false};
+        if ((flags & SCRIPT_VERIFY_TAPROOT) && (flags & SCRIPT_VERIFY_EXPERIMENTAL_PQC)) {
+            for (const auto& out : spent_outputs) {
+                int witver{0};
+                std::vector<unsigned char> witprog;
+                if (out.scriptPubKey.IsWitnessProgram(witver, witprog) && witver == 2 && witprog.size() == 32) {
+                    force_bip341 = true;
+                    break;
+                }
+            }
+        }
+        txdata.Init(tx, std::move(spent_outputs), force_bip341);
     }
     assert(txdata.m_spent_outputs.size() == tx.vin.size());
 
@@ -2280,6 +2300,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     // Enforce BIP147 NULLDUMMY (activated simultaneously with segwit)
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_SEGWIT)) {
         flags |= SCRIPT_VERIFY_NULLDUMMY;
+    }
+
+    // Enforce experimental witness v2 PQC checks after the buried PQC deployment activates.
+    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_PQC)) {
+        flags |= SCRIPT_VERIFY_EXPERIMENTAL_PQC;
     }
 
     return flags;
@@ -6422,3 +6447,4 @@ util::Result<void> ChainstateManager::ActivateBestChains()
     }
     return {};
 }
+

@@ -11,6 +11,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <crypto/pqc.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
@@ -210,7 +211,7 @@ static bool CheckSigopsBIP54(const CTransaction& tx, const CCoinsViewCache& inpu
  *
  * We also check the total number of non-witness sigops across the whole transaction, as per BIP54.
  */
-bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool enable_pqc_v2)
 {
     if (tx.IsCoinBase()) {
         return true; // Coinbases don't use vin normally
@@ -225,11 +226,21 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 
         std::vector<std::vector<unsigned char> > vSolutions;
         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
-        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN) {
+        if (whichType == TxoutType::NONSTANDARD) {
             // WITNESS_UNKNOWN failures are typically also caught with a policy
             // flag in the script interpreter, but it can be helpful to catch
             // this type of NONSTANDARD transaction earlier in transaction
             // validation.
+            return false;
+        }
+        if (whichType == TxoutType::WITNESS_UNKNOWN) {
+            int witnessversion;
+            std::vector<unsigned char> witnessprogram;
+            if (enable_pqc_v2 &&
+                prev.scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram) &&
+                IsExperimentalPQCWitnessProgram(witnessversion, witnessprogram)) {
+                continue;
+            }
             return false;
         } else if (whichType == TxoutType::SCRIPTHASH) {
             std::vector<std::vector<unsigned char> > stack;
@@ -248,7 +259,7 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
     return true;
 }
 
-bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool enable_pqc_v2)
 {
     if (tx.IsCoinBase())
         return true; // Coinbases are skipped
@@ -333,6 +344,27 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
                 return false;
             }
         }
+
+        // Check policy limits for experimental PQC v2 spends (key-path only):
+        // - No annexes
+        // - Fixed witness item count
+        // - Canonical scheme-specific PQC pubkey/signature sizes (see crypto/pqc.*)
+        if (enable_pqc_v2 && IsExperimentalPQCWitnessProgram(witnessversion, witnessprogram, p2sh)) {
+            std::span stack{tx.vin[i].scriptWitness.stack};
+            // Annexes are not supported for PQC v2, but unlike Taproot v1 key/script-path spends this witness
+            // format has a fixed 5-item stack where the last item is always the PQC signature. Do not reinterpret
+            // a signature starting with ANNEX_TAG (0x50) as an annex; requiring the exact stack size below is
+            // sufficient to reject any extra trailing annex item.
+            if (stack.size() != 5) return false;
+            // internal key and small metadata sizes
+            if (stack[1].size() != 32) return false;
+            if (stack[2].size() != 1) return false; // scheme id
+            const uint8_t scheme_id = stack[2][0];
+            const auto lim = pqc::GetLimits(scheme_id);
+            if (!lim.has_value()) return false;
+            if (stack[3].size() < lim->pubkey_min || stack[3].size() > lim->pubkey_max) return false;
+            if (stack[4].size() < lim->sig_min || stack[4].size() > lim->sig_max) return false;
+        }
     }
     return true;
 }
@@ -392,3 +424,5 @@ int64_t GetVirtualTransactionInputSize(const CTxIn& txin, int64_t nSigOpCost, un
 {
     return GetVirtualTransactionSize(GetTransactionInputWeight(txin), nSigOpCost, bytes_per_sigop);
 }
+
+

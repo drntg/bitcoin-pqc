@@ -5,13 +5,179 @@
 #include <psbt.h>
 
 #include <common/types.h>
+#include <crypto/pqc.h>
+#include <key.h>
 #include <node/types.h>
 #include <policy/policy.h>
+#include <script/interpreter.h>
 #include <script/signingprovider.h>
 #include <util/check.h>
 #include <util/strencodings.h>
 
 using common::PSBTError;
+
+namespace {
+constexpr std::array<unsigned char, 3> PSBT_PQC_IDENTIFIER{{'p', 'q', 'c'}};
+
+enum class PQCPSBTSubtype : uint64_t {
+    INTERNAL_PUBKEY = 0,
+    SCHEME_ID = 1,
+    PUBKEY = 2,
+};
+
+std::vector<unsigned char> MakeProprietaryKey(uint64_t subtype)
+{
+    DataStream key;
+    const std::vector<unsigned char> identifier{PSBT_PQC_IDENTIFIER.begin(), PSBT_PQC_IDENTIFIER.end()};
+    key << CompactSizeWriter(PSBT_IN_PROPRIETARY);
+    key << identifier;
+    WriteCompactSize(key, subtype);
+    std::vector<unsigned char> out;
+    out.reserve(key.size());
+    for (const std::byte byte : key) {
+        out.push_back(static_cast<unsigned char>(byte));
+    }
+    return out;
+}
+
+PSBTProprietary MakePQCProperty(PQCPSBTSubtype subtype, const std::vector<unsigned char>& value)
+{
+    PSBTProprietary prop;
+    prop.subtype = static_cast<uint64_t>(subtype);
+    prop.identifier.assign(PSBT_PQC_IDENTIFIER.begin(), PSBT_PQC_IDENTIFIER.end());
+    prop.key = MakeProprietaryKey(prop.subtype);
+    prop.value = value;
+    return prop;
+}
+
+bool IsPQCProperty(const PSBTProprietary& prop, PQCPSBTSubtype subtype)
+{
+    return prop.identifier.size() == PSBT_PQC_IDENTIFIER.size() &&
+           std::equal(prop.identifier.begin(), prop.identifier.end(), PSBT_PQC_IDENTIFIER.begin()) &&
+           prop.subtype == static_cast<uint64_t>(subtype);
+}
+
+std::optional<std::vector<unsigned char>> GetPQCPropertyValue(const PSBTInput& input, PQCPSBTSubtype subtype)
+{
+    for (const auto& prop : input.m_proprietary) {
+        if (IsPQCProperty(prop, subtype)) return prop.value;
+    }
+    return std::nullopt;
+}
+
+void ErasePQCProperties(PSBTInput& input)
+{
+    std::erase_if(input.m_proprietary, [](const PSBTProprietary& prop) {
+        return prop.identifier.size() == PSBT_PQC_IDENTIFIER.size() &&
+               std::equal(prop.identifier.begin(), prop.identifier.end(), PSBT_PQC_IDENTIFIER.begin());
+    });
+}
+
+std::optional<PQCPSBTSigningData> GetPQCPSBTInputDataInternal(const PSBTInput& input)
+{
+    const auto internal_pubkey_bytes = GetPQCPropertyValue(input, PQCPSBTSubtype::INTERNAL_PUBKEY);
+    const auto scheme_id_bytes = GetPQCPropertyValue(input, PQCPSBTSubtype::SCHEME_ID);
+    const auto pqc_pubkey = GetPQCPropertyValue(input, PQCPSBTSubtype::PUBKEY);
+    if (!internal_pubkey_bytes.has_value() || !scheme_id_bytes.has_value() || !pqc_pubkey.has_value()) {
+        return std::nullopt;
+    }
+    if (internal_pubkey_bytes->size() != 32 || scheme_id_bytes->size() != 1) {
+        return std::nullopt;
+    }
+
+    PQCPSBTSigningData data;
+    data.internal_pubkey = XOnlyPubKey{std::span<const unsigned char>{internal_pubkey_bytes->data(), internal_pubkey_bytes->size()}};
+    if (!data.internal_pubkey.IsFullyValid()) return std::nullopt;
+    data.pqc_scheme_id = scheme_id_bytes->front();
+    data.pqc_pubkey = *pqc_pubkey;
+    return data;
+}
+
+bool SignPSBTPQCInput(
+    const SigningProvider& provider,
+    PSBTInput& input,
+    const CMutableTransaction& tx,
+    int index,
+    const PrecomputedTransactionData& txdata,
+    int sighash,
+    const CTxOut& utxo,
+    SignatureData& sigdata)
+{
+    if (!IsExperimentalPQCWitnessProgram(utxo.scriptPubKey)) return false;
+
+    const auto psbt_data_opt = GetPQCPSBTInputDataInternal(input);
+    if (!psbt_data_opt.has_value()) return false;
+    const auto& psbt_data = *psbt_data_opt;
+
+    int witver{0};
+    std::vector<unsigned char> witprog;
+    if (!utxo.scriptPubKey.IsWitnessProgram(witver, witprog) || !IsExperimentalPQCWitnessProgram(witver, witprog)) {
+        return false;
+    }
+
+    const auto lim = pqc::GetLimits(psbt_data.pqc_scheme_id);
+    if (!lim.has_value()) return false;
+    if (psbt_data.pqc_pubkey.size() < lim->pubkey_min || psbt_data.pqc_pubkey.size() > lim->pubkey_max) return false;
+
+    const XOnlyPubKey program_q{witprog};
+    PQCSigningData data;
+    if (!provider.GetPQCSigningData(program_q, data)) return false;
+    if (!data.internal_key.IsValid()) return false;
+    if (data.pqc_scheme_id != psbt_data.pqc_scheme_id) return false;
+    if (data.pqc_pubkey != psbt_data.pqc_pubkey) return false;
+
+    const uint256 commit = ComputePQCCommitment(data.pqc_scheme_id, data.pqc_pubkey);
+    const XOnlyPubKey internal_xonly{data.internal_key.GetPubKey()};
+    if (!(internal_xonly == psbt_data.internal_pubkey)) return false;
+    auto tweaked = internal_xonly.CreateTapTweak(&commit);
+    if (!tweaked.has_value() || !(tweaked->first == program_q)) return false;
+
+    ScriptExecutionData execdata;
+    execdata.m_annex_init = true;
+    execdata.m_annex_present = false;
+
+    uint256 sig_hash;
+    if (!SignatureHashSchnorr(sig_hash, execdata, tx, index, sighash, SigVersion::TAPROOT, txdata, MissingDataBehavior::FAIL)) {
+        return false;
+    }
+
+    std::vector<unsigned char> schnorr_sig(64);
+    if (!data.internal_key.SignSchnorr(sig_hash, schnorr_sig, &commit, uint256{})) return false;
+    if (sighash != SIGHASH_DEFAULT) schnorr_sig.push_back(static_cast<unsigned char>(sighash));
+
+    std::vector<uint8_t> pqc_sig;
+    const auto msg = std::span<const uint8_t>{sig_hash.begin(), sig_hash.size()};
+    if (!pqc::Sign(data.pqc_scheme_id, data.pqc_seckey, msg, pqc_sig)) return false;
+    if (pqc_sig.size() < lim->sig_min || pqc_sig.size() > lim->sig_max) return false;
+
+    CScriptWitness witness;
+    witness.stack.reserve(5);
+    witness.stack.emplace_back(std::move(schnorr_sig));
+    witness.stack.emplace_back(internal_xonly.begin(), internal_xonly.end());
+    witness.stack.emplace_back(std::vector<unsigned char>{data.pqc_scheme_id});
+    witness.stack.emplace_back(data.pqc_pubkey.begin(), data.pqc_pubkey.end());
+    witness.stack.emplace_back(pqc_sig.begin(), pqc_sig.end());
+
+    sigdata.witness = true;
+    sigdata.complete = true;
+    sigdata.scriptWitness = std::move(witness);
+    return true;
+}
+} // namespace
+
+void SetPQCPSBTInputData(PSBTInput& input, const PQCPSBTSigningData& data)
+{
+    ErasePQCProperties(input);
+
+    input.m_proprietary.insert(MakePQCProperty(PQCPSBTSubtype::INTERNAL_PUBKEY, {data.internal_pubkey.begin(), data.internal_pubkey.end()}));
+    input.m_proprietary.insert(MakePQCProperty(PQCPSBTSubtype::SCHEME_ID, {data.pqc_scheme_id}));
+    input.m_proprietary.insert(MakePQCProperty(PQCPSBTSubtype::PUBKEY, data.pqc_pubkey));
+}
+
+std::optional<PQCPSBTSigningData> GetPQCPSBTInputData(const PSBTInput& input)
+{
+    return GetPQCPSBTInputDataInternal(input);
+}
 
 PartiallySignedTransaction::PartiallySignedTransaction(const CMutableTransaction& tx) : tx(tx)
 {
@@ -344,10 +510,15 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
         return false;
     }
 
+    script_verify_flags verify_flags{STANDARD_SCRIPT_VERIFY_FLAGS};
+    if (IsExperimentalPQCWitnessProgram(utxo.scriptPubKey)) {
+        verify_flags |= SCRIPT_VERIFY_EXPERIMENTAL_PQC;
+    }
+
     if (txdata) {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, verify_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, verify_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
     }
 }
 
@@ -437,12 +608,14 @@ PSBTError SignPSBTInput(const SigningProvider& provider, PartiallySignedTransact
         return PSBTError::MISSING_INPUTS;
     }
 
+    const bool is_pqc_input = IsExperimentalPQCWitnessProgram(utxo.scriptPubKey);
+
     // Get the sighash type
     // If both the field and the parameter are provided, they must match
     // If only the parameter is provided, use it and add it to the PSBT if it is other than SIGHASH_DEFAULT
     // for all input types, and not SIGHASH_ALL for non-taproot input types.
     // If neither are provided, use SIGHASH_DEFAULT if it is taproot, and SIGHASH_ALL for everything else.
-    if (!sighash) sighash = utxo.scriptPubKey.IsPayToTaproot() ? SIGHASH_DEFAULT : SIGHASH_ALL;
+    if (!sighash) sighash = (utxo.scriptPubKey.IsPayToTaproot() || is_pqc_input) ? SIGHASH_DEFAULT : SIGHASH_ALL;
     Assert(sighash.has_value());
     // For user safety, the desired sighash must be provided if the PSBT wants something other than the default set in the previous line.
     if (input.sighash_type && input.sighash_type != sighash) {
@@ -451,7 +624,7 @@ PSBTError SignPSBTInput(const SigningProvider& provider, PartiallySignedTransact
     // Set the PSBT sighash field when sighash is not DEFAULT or ALL
     // DEFAULT is allowed for non-taproot inputs since DEFAULT may be passed for them (e.g. the psbt being signed also has taproot inputs)
     // Note that signing already aliases DEFAULT to ALL for non-taproot inputs.
-    if (utxo.scriptPubKey.IsPayToTaproot() ? sighash != SIGHASH_DEFAULT :
+    if ((utxo.scriptPubKey.IsPayToTaproot() || is_pqc_input) ? sighash != SIGHASH_DEFAULT :
                                             (sighash != SIGHASH_DEFAULT && sighash != SIGHASH_ALL)) {
         input.sighash_type = sighash;
     }
@@ -477,8 +650,16 @@ PSBTError SignPSBTInput(const SigningProvider& provider, PartiallySignedTransact
     }
 
     sigdata.witness = false;
-    bool sig_complete;
-    if (txdata == nullptr) {
+    bool sig_complete{false};
+    PrecomputedTransactionData txdata_local;
+    const PrecomputedTransactionData* effective_txdata{txdata};
+    if (is_pqc_input && effective_txdata == nullptr) {
+        txdata_local = PrecomputePSBTData(psbt);
+        effective_txdata = &txdata_local;
+    }
+    if (is_pqc_input && effective_txdata != nullptr) {
+        sig_complete = SignPSBTPQCInput(provider, input, tx, index, *effective_txdata, *sighash, utxo, sigdata);
+    } else if (txdata == nullptr) {
         sig_complete = ProduceSignature(provider, DUMMY_SIGNATURE_CREATOR, utxo.scriptPubKey, sigdata);
     } else {
         MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, *sighash);
