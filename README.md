@@ -20,7 +20,6 @@ Each spend pairs a classical Schnorr signature over the tweaked Taproot key with
 | **Institution** | Masaryk University, Faculty of Informatics |
 | **Year** | 2026 |
 | **Supervisor** | Mgr. Marek Sýs, Ph.D. |
-| **Thesis snapshot** | commit [`bfcb72f1`](https://github.com/drntg/bitcoin-pqc/commit/bfcb72f106ba2c63d76be173a4c860c5a0bf8beb) |
 
 ## Building
 
@@ -50,8 +49,6 @@ The benchmark pipeline lives in [`contrib/pqc-bench/`](contrib/pqc-bench/). To r
 ```bash
 RUN_PROFILE=full REPEATS=10 ./contrib/pqc-bench/run_all.sh
 ```
-
-The aggregated run referenced in the thesis is in [`bench-results/20260329T165120Z/`](bench-results/20260329T165120Z/).
 
 ## License
 
